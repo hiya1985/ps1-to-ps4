@@ -34,6 +34,13 @@ Inside each PKG is our own PS4 player: the open-source **PCSX ReARMed** emulator
   Hold touchpad + **R1** to save state, + **L1** to load state, + **Triangle** for the next disc
   (an on-screen message confirms it: STATE SAVED / STATE LOADED / DISC 2 / 4, in red if it
   failed; multi-disc games show DISC 1 / N at start)
+- **Graphics** (touchpad + **Circle** switches, shown on screen, remembered per game):
+  - **HD SMOOTH** (default): the xBR pixel-art upscaler (`player/src/xbr.h`) redraws every
+    frame at 2x, so blocky pixels, sprites, text and textures get smooth, clean edges
+  - **ORIGINAL**: exactly what the PS1 drew
+  - Start a game in another mode with `ps4_graphics=original|smooth` in `game/launch.txt`
+  - Real HD textures (redrawn art) would need per-game texture packs and a GPU renderer,
+    which this player doesn't have
 - **Game speed**: touchpad + **R2** faster, touchpad + **L2** slower (0.5x, 0.75x, 1x, 1.5x, 2x, 3x;
   shows SPEED 2X etc.). Sound plays at the same speed. Start a game at another speed with
   `ps4_speed=1.5` in `game/launch.txt`

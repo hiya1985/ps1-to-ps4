@@ -8,7 +8,8 @@
  * /data/ps1-to-ps4/<id>/  memory card, save states, log.txt
  *
  * Hotkeys (hold TOUCHPAD): +R1 save state, +L1 load state, +TRIANGLE next disc,
- * +R2 / +L2 game speed up / down (0.5x .. 3x), +SQUARE cheat menu.
+ * +R2 / +L2 game speed up / down (0.5x .. 3x), +SQUARE cheat menu,
+ * +CIRCLE graphics: HD SMOOTH (xBR) / ORIGINAL.
  * Tap TOUCHPAD alone = SELECT.
  */
 #include <errno.h>
@@ -25,6 +26,7 @@
 #include <libretro.h>
 #include "ps4.h"
 #include "font.h"
+#include "xbr.h"
 
 /* ------------------------------------------------------------------ paths/log */
 #define GAME_DIR "/app0/game"
@@ -87,6 +89,26 @@ static const char *opt_get(const char *k)
     for (int i = 0; i < nopts; i++)
         if (!strcmp(opts[i].key, k)) return opts[i].val;
     return NULL;
+}
+
+static bool opts_dirty;
+
+/* Graphics modes (touchpad + CIRCLE switches, remembered per game in graphics.txt):
+ *  HD SMOOTH - the xBR pixel-art upscaler (xbr.h) redraws every frame at 2x: blocky
+ *              pixels, sprites, text and textures get smooth, clean edges. Dithering (the
+ *              PS1's dot pattern) is off, because upscaled it looks like noise.
+ *  ORIGINAL  - exactly what the PS1 drew. */
+enum { GFX_ORIGINAL, GFX_SMOOTH, GFX_N };
+static const char *gfx_name[GFX_N] = { "ORIGINAL", "HD SMOOTH" };
+static const char *gfx_file[GFX_N] = { "original", "smooth" };
+static int gfx_mode;
+static volatile bool xbr_on;  /* xBR filter in video_cb */
+static void gfx_apply(int m)
+{
+    gfx_mode = m;
+    xbr_on = m == GFX_SMOOTH;
+    opt_set("pcsx_rearmed_dithering", m == GFX_ORIGINAL ? "enabled" : "disabled", true);
+    opts_dirty = true;
 }
 
 static char *trim(char *s)
@@ -254,26 +276,31 @@ static int speed_idx = SPEED_NORMAL;
 static volatile double game_speed = 1.0;
 static bool skip_draw;
 
-static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
+/* HD SMOOTH: the frame is turned into XRGB, upscaled 2x with xBR, then scaled to the screen.
+ * Only for normal PS1 resolutions; 640x480 hi-res frames would cost too much, so they are
+ * shown as they are. */
+#define XBR_MAX_PIXELS (400 * 256)
+static uint32_t xbr_src[XBR_MAX_PIXELS];
+static int xbr_yuvbuf[XBR_MAX_PIXELS];
+static uint32_t xbr_out[XBR_MAX_PIXELS * 4];
+static int *yuv565, *yuv1555;      /* colour -> packed YUV for xBR, built on first use */
+
+/* Scale screen rows y0..y1-1 from a frame (nearest neighbour). The framebuffer is
+ * write-combined memory: writing is fast, READING it back is very slow, so each scaled
+ * line is built in a cached buffer and only written out. */
+static void scale_rows(const void *data, size_t pitch, int fmt, uint32_t *dst, uint32_t *line,
+                       int y0, int y1)
 {
-    if (!data || !w || !h) return;   /* dupe frame: keep showing the last one */
-    if (skip_draw) return;           /* fast forward: a later frame this refresh is shown */
-    uint64_t t0 = sceKernelGetProcessTime();
-    if ((int)w != last_w || (int)h != last_h) setup_scale(w, h);
-    uint32_t *dst = fb[back_idx];
-    /* The framebuffer is write-combined memory: writing is fast, READING it back is very
-     * slow. So each scaled line is built in this cached buffer and only written out. */
-    static uint32_t line[SCREEN_W] __attribute__((aligned(64)));
     int prev = -1;
-    for (int y = 0; y < SCREEN_H; y++) {
+    for (int y = y0; y < y1; y++) {
         int sy = ymap[y];
         if (sy != prev) {
             prev = sy;
             const uint8_t *src = (const uint8_t *)data + (size_t)sy * pitch;
-            if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+            if (fmt == RETRO_PIXEL_FORMAT_XRGB8888) {
                 const uint32_t *s = (const uint32_t *)src;
                 for (int x = 0; x < out_w; x++) line[x] = s[xmap[x]] | 0xFF000000u;
-            } else if (pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+            } else if (fmt == RETRO_PIXEL_FORMAT_RGB565) {
                 const uint16_t *s = (const uint16_t *)src;
                 for (int x = 0; x < out_w; x++) line[x] = lut565[s[xmap[x]]];
             } else {
@@ -283,6 +310,120 @@ static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
         }
         memcpy(dst + y * SCREEN_W + out_x, line, out_w * 4);
     }
+}
+
+/* Worker pool: each frame's xBR and screen scaling are split into horizontal bands, one
+ * per CPU core (the main thread takes band 0). xBR alone took ~15 ms on one PS4 core. */
+#define MAX_BANDS 4
+static int pool_n = 1;                 /* bands in use = 1 + workers that started */
+static bool pool_started;
+static pthread_mutex_t pool_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t pool_go = PTHREAD_COND_INITIALIZER, pool_done = PTHREAD_COND_INITIALIZER;
+static unsigned pool_gen;
+static int pool_left;
+static struct { int phase; const void *data; size_t pitch; int fmt; unsigned w, h; uint32_t *dst; } job;
+static uint32_t band_line[MAX_BANDS][SCREEN_W] __attribute__((aligned(64)));
+
+static void band_work(int b)
+{
+    int n = pool_n;
+    if (job.phase == 0) {
+        int y0 = (int)job.h * b / n, y1 = (int)job.h * (b + 1) / n;
+        xbr2x(xbr_src, xbr_yuvbuf, job.w, job.h, job.w, xbr_out, 2 * job.w, y0, y1);
+    } else {
+        scale_rows(job.data, job.pitch, job.fmt, job.dst, band_line[b], SCREEN_H * b / n,
+                   SCREEN_H * (b + 1) / n);
+    }
+}
+
+static void *pool_worker(void *arg)
+{
+    int b = (int)(intptr_t)arg;
+    unsigned gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&pool_m);
+        while (pool_gen == gen) pthread_cond_wait(&pool_go, &pool_m);
+        gen = pool_gen;
+        pthread_mutex_unlock(&pool_m);
+        band_work(b);
+        pthread_mutex_lock(&pool_m);
+        if (--pool_left == 0) pthread_cond_signal(&pool_done);
+        pthread_mutex_unlock(&pool_m);
+    }
+    return NULL;
+}
+
+static void pool_run(int phase)
+{
+    if (!pool_started) {
+        pool_started = true;
+        for (int b = 1; b < MAX_BANDS; b++) {
+            pthread_t t;
+            if (pthread_create(&t, NULL, pool_worker, (void *)(intptr_t)b) != 0) break;
+            pool_n = b + 1;
+        }
+        plog("video: %d threads", pool_n);
+    }
+    job.phase = phase;
+    if (pool_n > 1) {
+        pthread_mutex_lock(&pool_m);
+        pool_left = pool_n - 1;
+        pool_gen++;
+        pthread_cond_broadcast(&pool_go);
+        pthread_mutex_unlock(&pool_m);
+    }
+    band_work(0);
+    if (pool_n > 1) {
+        pthread_mutex_lock(&pool_m);
+        while (pool_left) pthread_cond_wait(&pool_done, &pool_m);
+        pthread_mutex_unlock(&pool_m);
+    }
+}
+
+static void video_cb(const void *data, unsigned w, unsigned h, size_t pitch)
+{
+    if (!data || !w || !h) return;   /* dupe frame: keep showing the last one */
+    if (skip_draw) return;           /* fast forward: a later frame this refresh is shown */
+    uint64_t t0 = sceKernelGetProcessTime();
+    int fmt = pixfmt;
+    if (xbr_on && w * h <= XBR_MAX_PIXELS) {
+        if (!yuv565) {
+            yuv565 = malloc(65536 * sizeof(int));
+            yuv1555 = malloc(32768 * sizeof(int));
+            for (int i = 0; i < 65536; i++) yuv565[i] = xbr_yuv(lut565[i]);
+            for (int i = 0; i < 32768; i++) yuv1555[i] = xbr_yuv(lut1555[i]);
+        }
+        for (unsigned y = 0; y < h; y++) {
+            const uint8_t *src = (const uint8_t *)data + (size_t)y * pitch;
+            uint32_t *d = xbr_src + y * w;
+            int *yv = xbr_yuvbuf + y * w;
+            if (pixfmt == RETRO_PIXEL_FORMAT_XRGB8888) {
+                const uint32_t *s = (const uint32_t *)src;
+                for (unsigned x = 0; x < w; x++) { d[x] = s[x] | 0xFF000000u; yv[x] = xbr_yuv(d[x]); }
+            } else if (pixfmt == RETRO_PIXEL_FORMAT_RGB565) {
+                const uint16_t *s = (const uint16_t *)src;
+                for (unsigned x = 0; x < w; x++) { d[x] = lut565[s[x]]; yv[x] = yuv565[s[x]]; }
+            } else {
+                const uint16_t *s = (const uint16_t *)src;
+                for (unsigned x = 0; x < w; x++) { d[x] = lut1555[s[x] & 0x7FFF]; yv[x] = yuv1555[s[x] & 0x7FFF]; }
+            }
+        }
+        job.w = w;
+        job.h = h;
+        pool_run(0);
+        data = xbr_out;
+        w *= 2;
+        h *= 2;
+        pitch = w * 4;
+        fmt = RETRO_PIXEL_FORMAT_XRGB8888;
+    }
+    if ((int)w != last_w || (int)h != last_h) setup_scale(w, h);
+    uint32_t *dst = fb[back_idx];
+    job.data = data;
+    job.pitch = pitch;
+    job.fmt = fmt;
+    job.dst = dst;
+    pool_run(1);
     uint64_t dt = sceKernelGetProcessTime() - t0;
     st_vid_us += dt;
     st_vid_n++;
@@ -535,7 +676,8 @@ static bool environ_cb(unsigned cmd, void *data)
         return v->value != NULL;
     }
     case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
-        *(bool *)data = false;
+        *(bool *)data = opts_dirty;    /* set when an option changes in game (HD toggle) */
+        opts_dirty = false;
         return true;
     case RETRO_ENVIRONMENT_SET_DISK_CONTROL_INTERFACE:
         memcpy(&disk, data, sizeof disk);
@@ -801,6 +943,17 @@ static void menu_frame(void)
     frame_ready = true;
 }
 
+static void hd_toggle(void)
+{
+    gfx_apply((gfx_mode + 1) % GFX_N);
+    char p[300];
+    path_in_save(p, sizeof p, "graphics.txt");     /* remembered per game */
+    FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%s\n", gfx_file[gfx_mode]); fclose(f); }
+    osd(gfx_mode == GFX_ORIGINAL ? OSD_YELLOW : OSD_GREEN, "GRAPHICS %s", gfx_name[gfx_mode]);
+    plog("graphics %s", gfx_name[gfx_mode]);
+}
+
 static void set_speed(int i)
 {
     speed_idx = i;
@@ -818,6 +971,7 @@ static void hotkeys(void)
         if (pressed(BTN_R1)) { state_save(); touch_combo = true; }
         if (pressed(BTN_L1)) { state_load(); touch_combo = true; }
         if (pressed(BTN_TRIANGLE)) { next_disc(); touch_combo = true; }
+        if (pressed(BTN_CIRCLE)) { hd_toggle(); touch_combo = true; }
         if (pressed(BTN_R2) || pressed(BTN_L2)) {
             speed_idx += pressed(BTN_R2) ? 1 : -1;
             if (speed_idx < 0) speed_idx = 0;
@@ -925,8 +1079,25 @@ int main(void)
     else if (!drc) opt_set("pcsx_rearmed_drc", "enabled", true);
     if (!opt_get("pcsx_rearmed_gpu_thread_rendering"))
         opt_set("pcsx_rearmed_gpu_thread_rendering", "enabled", true);
-    plog("options: drc=%s gpu_thread=%s", opt_get("pcsx_rearmed_drc"),
-         opt_get("pcsx_rearmed_gpu_thread_rendering"));
+    {   /* graphics: HD SMOOTH by default; the in-game choice (graphics.txt) wins, then
+         * ps4_graphics=original|smooth in launch.txt (ps4_hd=0 = original) */
+        int m = GFX_SMOOTH;
+        const char *h = opt_get("ps4_hd");
+        if (h && !atoi(h)) m = GFX_ORIGINAL;
+        const char *g = opt_get("ps4_graphics");
+        char p[300], line[32] = "";
+        path_in_save(p, sizeof p, "graphics.txt");
+        FILE *f = fopen(p, "r");
+        if (f) { if (fgets(line, sizeof line, f)) g = trim(line); fclose(f); }
+        if (g) {
+            for (int i = 0; i < GFX_N; i++) if (!strcmp(g, gfx_file[i])) m = i;
+            if (!strcmp(g, "hd") || !strcmp(g, "hd3d")) m = GFX_SMOOTH;   /* older versions */
+        }
+        gfx_apply(m);
+        opts_dirty = false;
+    }
+    plog("options: drc=%s gpu_thread=%s graphics=%s", opt_get("pcsx_rearmed_drc"),
+         opt_get("pcsx_rearmed_gpu_thread_rendering"), gfx_name[gfx_mode]);
 
     if (video_init() != 0) { plog("video init failed"); return 1; }
     sceSystemServiceHideSplashScreen();

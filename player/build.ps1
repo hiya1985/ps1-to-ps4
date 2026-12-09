@@ -118,11 +118,16 @@ if ($CoreOnly) { return }
 $plSrc = [ordered]@{}
 foreach ($f in Get-ChildItem src\*.c) { $plSrc[$f.Name] = @() }
 $plObjs = @(Compile-All $plSrc (Resolve-Path src).Path "build\player" ($base + @("-Wall", "-I$CORE\deps\libretro-common\include", "-Isrc")))
+# small fixes that need the core's own headers (e.g. cheatfix.c: code-patching cheats + JIT)
+$fixSrc = [ordered]@{}
+foreach ($f in Get-ChildItem corefix\*.c) { $fixSrc[$f.Name] = @() }
+New-Item -ItemType Directory -Force build\corefix | Out-Null
+$plObjs += @(Compile-All $fixSrc (Resolve-Path corefix).Path "build\corefix" ($base + $coreDefs + @("-I$CORE\libpcsxcore")))
 
 $libs = @("-lc", "-lm", "-lkernel", "-lc++", "-lSceVideoOut", "-lSceUserService", "-lScePad",
           "-lSceAudioOut", "-lSceSystemService", "-lSceSysmodule", "-lpthread")
 Write-Host "LD  eboot.elf"
-& ld.lld -m elf_x86_64 -pie --script "$TC\link.x" --eh-frame-hdr --wrap=fstat --wrap=stat --wrap=sysconf -o build\eboot.elf "-L$TC\lib" @libs "$TC\lib\crt1.o" @plObjs @coreObjs
+& ld.lld -m elf_x86_64 -pie --script "$TC\link.x" --eh-frame-hdr --wrap=fstat --wrap=stat --wrap=sysconf --wrap=ApplyCheats -o build\eboot.elf "-L$TC\lib" @libs "$TC\lib\crt1.o" @plObjs @coreObjs
 if ($LASTEXITCODE) { throw "link failed" }
 
 New-Item -ItemType Directory -Force out\sce_sys\about, out\sce_module | Out-Null
