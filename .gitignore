@@ -16,3 +16,6 @@ __pycache__/
 *.pyc
 # one-off maintenance scripts for my own console
 tools/
+
+# README screenshots
+!docs/*.png

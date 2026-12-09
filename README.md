@@ -10,6 +10,14 @@ python -m ps1_to_ps4 build game.cue --title "Game" --out OUT ^
        --donor DONOR_DIR --pkg-tool PkgTool.Core.exe [--ppf patch.ppf] [--cover art.png] [--ps4 192.168.1.50]
 ```
 
+![Main window](docs/main.png)
+
+*Build one game, a whole folder, or test it on PC first. The PKG can upload straight to the PS4.*
+
+![Find cheat window](docs/find-cheat.png)
+
+*Find cheat: makes working codes for patched or translated games by comparing two save states.*
+
 Get the code with the emulator core: `git clone --recursive https://github.com/hiya1985/ps1-to-ps4`
 
 Needs Python 3.10+ and Pillow (`pip install pillow`).
