@@ -1,0 +1,18 @@
+# games, PKGs and anything built from them - never published
+pkg/
+*.pkg
+*.bin
+*.cue
+*.chd
+*.iso
+*.ppf
+*.mcd
+*.png
+cheatfind/
+# build output (player\out holds system modules copied from the OpenOrbis toolchain)
+player/build/
+player/out/
+__pycache__/
+*.pyc
+# one-off maintenance scripts for my own console
+tools/
