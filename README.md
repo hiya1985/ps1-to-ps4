@@ -8,6 +8,36 @@ unzip it, and double-click `ps1-to-ps4.bat`. You also need Python 3.10+ with Pil
 with `OO_PS4_TOOLCHAIN` set (the app uses its PKG tool, and copies the player's support files from it
 the first time). The PS4 player comes ready-built in the zip.
 
+[![Watch the video](docs/video.jpg)](https://github.com/hiya1985/ps1-to-ps4/releases/download/v1.1.0/ps1-to-ps4-promo.mp4)
+
+*Click the picture to watch the 1-minute video: how to use it, the controls, and the cheats.*
+
+## Quick start
+1. Put each game (`.cue` + `.bin`, or `.chd`) in its own folder, e.g. `PS1\Game Name\`
+2. On the PS4, start GoldHEN and turn on its FTP server
+3. In the app, type the PS4's IP, tick **Upload to the PS4 after building**, and pick **Cheats**
+   (Auto, Manual or Off)
+4. Click **Build whole folder…** (or add one disc and click **Build**)
+5. On the PS4, install the PKGs from GoldHEN's **Package Installer** (`/data/pkg`)
+6. Each game now has its own icon on the home screen
+
+## Controls on the PS4
+The controller works like a PS1 pad: **OPTIONS** = START, **tap the touchpad** = SELECT.
+Hold the **touchpad** and press:
+
+| Button | Does |
+|---|---|
+| R1 | Save state |
+| L1 | Load state |
+| Square | Cheat menu (the game pauses) |
+| Circle | Graphics: HD SMOOTH / ORIGINAL |
+| R2 | Game faster (up to 3x) |
+| L2 | Game slower (down to 0.5x) |
+| Triangle | Next disc (multi-disc games) |
+
+In the cheat menu: **X** turns a cheat on/off, **Up/Down** moves, **L1/R1** pages, **O** closes.
+Cheat choices, graphics mode, speed and saves are remembered per game.
+
 Double-click `ps1-to-ps4.bat` to open the app, or use the CLI:
 
 ```
