@@ -122,18 +122,52 @@ def cht_path(cheats_dir: str, key: str) -> str:
     return os.path.join(cheats_dir, re.sub(r'[<>:"/\\|?*]', "_", key) + ".cht")
 
 
-def get_cheats(games: list, cheats_dir: str, log=print) -> dict:
-    """games: objects with .key and .discs [(n, path)]. Returns key -> .cht path."""
+MODES = ("auto", "manual", "off")   # auto: own .cht, else download; manual: own .cht only
+
+
+def own_cht(disc_path: str) -> str:
+    """The game's own cheat file: next to the disc, same base name."""
+    return os.path.splitext(disc_path)[0] + ".cht"
+
+
+def save_cht(entries: list[dict], dest: str) -> None:
+    """Write [{'desc','code'}] as a RetroArch .cht (quotes in names become ')."""
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    tmp = dest + ".part"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"cheats = {len(entries)}\n\n")
+        for i, e in enumerate(entries):
+            desc = e["desc"].replace('"', "'").replace("\n", " ").strip()
+            fh.write(f'cheat{i}_desc = "{desc}"\ncheat{i}_code = "{e["code"].strip()}"\n'
+                     f"cheat{i}_enable = false\n\n")
+    os.replace(tmp, dest)
+
+
+def normalize_code(text: str) -> str:
+    """'8009 7BB0 03E7' / '80097BB0 03E7\n...' -> '80097BB0+03E7+...' (no check)."""
+    hexes = re.sub(r"[^0-9A-Fa-f]", "", text).upper()
+    if len(hexes) % 12:
+        return "+".join(t for t in re.split(r"[+\s]+", text.strip().upper()) if t)
+    return "+".join(f"{hexes[i:i + 8]}+{hexes[i + 8:i + 12]}" for i in range(0, len(hexes), 12))
+
+
+def get_cheats(games: list, cheats_dir: str, log=print, mode: str = "auto") -> dict:
+    """games: objects with .key and .discs [(n, path)]. Returns key -> .cht path.
+    mode 'manual' uses only each game's own .cht (no download), 'off' returns nothing."""
     out, need = {}, []
+    if mode == "off":
+        return out
     for g in games:
-        own = os.path.splitext(g.discs[0][1])[0] + ".cht"
+        own = own_cht(g.discs[0][1])
         cached = cht_path(cheats_dir, g.key)
         if os.path.isfile(own):
             out[g.key] = own
         elif os.path.isfile(cached):
             out[g.key] = cached
-        else:
+        elif mode == "auto":
             need.append(g)
+        else:
+            log(f"  no cheat file for {g.key} (manual mode: add cheats with Edit cheats…)")
     if need:
         index = fetch_index(os.path.join(cheats_dir, "_index.json"))
         lookup = covers.build_lookup(index)

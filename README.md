@@ -2,6 +2,12 @@
 
 Turns your own PS1 disc dumps (BIN/CUE) into PS4 fake PKGs for a GoldHEN console.
 
+**Download:** get the latest zip from [Releases](https://github.com/hiya1985/ps1-to-ps4/releases),
+unzip it, and double-click `ps1-to-ps4.bat`. You also need Python 3.10+ with Pillow
+(`pip install pillow`) and the [OpenOrbis toolchain](https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain)
+with `OO_PS4_TOOLCHAIN` set (the app uses its PKG tool, and copies the player's support files from it
+the first time). The PS4 player comes ready-built in the zip.
+
 Double-click `ps1-to-ps4.bat` to open the app, or use the CLI:
 
 ```
@@ -18,6 +24,10 @@ python -m ps1_to_ps4 build game.cue --title "Game" --out OUT ^
 
 *Find cheat: makes working codes for patched or translated games by comparing two save states.*
 
+![Cheat editor](docs/cheat-editor.png)
+
+*Cheat editor: make your own cheat list, or change one from the database, and send it to the PS4.*
+
 Get the code with the emulator core: `git clone --recursive https://github.com/hiya1985/ps1-to-ps4`
 
 Needs Python 3.10+ and Pillow (`pip install pillow`).
@@ -27,7 +37,8 @@ Each game becomes its own PKG with its own home-screen icon, and nothing else ne
 Inside each PKG is our own PS4 player: the open-source **PCSX ReARMed** emulator (GPL-2.0,
 `third_party/pcsx_rearmed`) plus a small PS4 frontend (`player/src/main.c`). No Sony files are used.
 
-- Build the player once: `powershell -ExecutionPolicy Bypass -File player\build.ps1` (needs OpenOrbis + LLVM)
+- Release zips include the built player. From source, build it once:
+  `powershell -ExecutionPolicy Bypass -File player\build.ps1` (needs OpenOrbis + LLVM)
 - The app then picks `player\out` and the toolchain's `PkgTool.Core.exe` automatically
 - On the PS4, saves go to `/data/ps1-to-ps4/<TitleID>/` (memory card `card1.mcd`, `state0.bin`, `log.txt`)
 - Controls: everything maps 1:1 to the PS1 pad. **Touchpad tap = SELECT**.
@@ -68,6 +79,7 @@ makes one PKG per game:
 - Patch variants get different names, e.g. "Bloody Roar II (Undub)" and "Bloody Roar II (Re-Dub)"
 - Title IDs: the disc's serial for BIN/CUE, or `PSXC#####` from the file name for CHD.
   The same file always gets the same ID, so rebuilding updates the game and keeps its saves
+- Games can sit in their own folders, e.g. `PS1\<game>\<game>.cue` (up to 3 levels deep)
 - Games already built are skipped (`--rebuild` forces them); `--list` only shows what would be built
 
 Tested on a PS4: Gunbird (CHD) and Ace Combat 3 (2-disc CHD).
@@ -76,8 +88,21 @@ Tested on a PS4: Gunbird (CHD) and Ace Combat 3 (2-disc CHD).
 Hold the **touchpad** and press **Square** in a game to open the cheat menu (the game pauses):
 **X** turns a cheat on/off, **O** closes, **L1/R1** pages. Choices are remembered per game.
 
+Choose how each build gets its cheats in the app (**Cheats** row, or `--cheats` for `batch`):
+- **Auto** (default): the game's own list if it has one, otherwise one downloaded from libretro-database
+- **Manual**: only your own list, nothing is downloaded
+- **Off**: no cheats
+
+**Edit cheats…** opens the cheat editor for the game in the disc list (or asks for a game file).
+Add, change, delete and reorder cheats; type codes as `80097BB0 03E7` lines, with `+` or spaces.
+**Get from database** and **Import .cht…** add existing lists, and **Save + send to PS4** updates
+the game on the PS4 right away (restart it there). The list is saved next to the disc as
+`<game>.cht`, which every build uses before the database. Codes the emulator can't use (like `????`
+placeholders) are marked ⚠ and left out.
+
 Codes are RetroArch `.cht` files from libretro-database, matched by name like the covers
-(35 of the 47 test games have some). The player reads them from
+(35 of the 47 test games have some). Cheats that patch game code (like walk-through-walls) work too:
+the player tells the JIT to re-translate any code a cheat changes (`player/corefix/cheatfix.c`). The player reads them from
 `/data/ps1-to-ps4/<TitleID>/cheats.cht` on the PS4 first, so you can add or change cheats
 **without rebuilding**:
 

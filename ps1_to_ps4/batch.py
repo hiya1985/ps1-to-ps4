@@ -71,9 +71,28 @@ def hashed_id(key: str, taken: set) -> str:
     return f"PSXC{n:05d}"
 
 
+def _game_dirs(folder: str) -> list[str]:
+    """The folder and its subfolders up to 3 levels down, so games can be sorted like
+    <folder>/PS1/<game>/. Folders named 'cheats' are skipped."""
+    dirs = []
+    base = folder.rstrip("\\/").count(os.sep)
+    for root, subs, _ in os.walk(folder):
+        subs[:] = sorted(s for s in subs if s.lower() != "cheats")
+        if root.rstrip("\\/").count(os.sep) - base >= 3:
+            subs[:] = []
+        dirs.append(root)
+    return dirs
+
+
 def scan(folder: str) -> list[Game]:
-    files = sorted(os.listdir(folder))
     games: dict[str, Game] = {}
+    for d in _game_dirs(folder):
+        _scan_dir(d, games)
+    return _finish(list(games.values()))
+
+
+def _scan_dir(folder: str, games: dict) -> None:
+    files = sorted(os.listdir(folder))
     cue_stems = {os.path.splitext(f)[0] for f in files if f.lower().endswith(".cue")}
     for f in files:
         low = f.lower()
@@ -87,7 +106,9 @@ def scan(folder: str) -> list[Game]:
         ppf = os.path.join(folder, os.path.splitext(f)[0] + ".ppf")
         if low.endswith(".cue") and os.path.isfile(ppf) and len(g.discs) == 1:
             g.ppf = ppf
-    out = list(games.values())
+
+
+def _finish(out: list[Game]) -> list[Game]:
     for g in out:
         g.discs.sort()
     # same short title twice (patch variants): add the variant tag so the PS4 icons differ
@@ -151,14 +172,54 @@ def pkg_path(out_dir: str, g: Game) -> str:
     return os.path.join(out_dir, sfo.make_content_id(g.title_id) + ".pkg")
 
 
-def send_cheats(folder: str, out_dir: str, host: str, log=print) -> int:
-    """Upload each game's .cht to /data/ps1-to-ps4/<title id>/cheats.cht on the PS4.
-    The player reads it from there, so cheats change without rebuilding the PKG."""
+def upload_cheat(f, title_id: str, path: str) -> tuple[int, int]:
+    """Clean a .cht and store it as /data/ps1-to-ps4/<id>/cheats.cht over an open FTP."""
     import ftplib
     import io
     from . import cheats
+    remote = f"/data/ps1-to-ps4/{title_id}"
+    for d in ("/data/ps1-to-ps4", remote):
+        try:
+            f.mkd(d)
+        except ftplib.error_perm:
+            pass   # already exists
+    clean = path + ".clean"
+    kept, dropped = cheats.write_clean_cht(path, clean)
+    try:
+        with open(clean, "rb") as fh:
+            f.storbinary(f"STOR {remote}/cheats.cht", io.BytesIO(fh.read()))
+    finally:
+        os.remove(clean)
+    return kept, dropped
+
+
+def send_cheat_file(host: str, title_id: str, path: str, log=print) -> int:
+    import ftplib
+    f = ftplib.FTP()
+    f.connect(host, 2121, timeout=15)
+    f.login()
+    try:
+        kept, dropped = upload_cheat(f, title_id, path)
+    finally:
+        f.quit()
+    log(f"  {title_id}: sent {kept} cheats to the PS4"
+        + (f" ({dropped} unusable codes left out)" if dropped else ""))
+    return kept
+
+
+def send_cheats(folder: str, out_dir: str, host: str, log=print, mode: str = "auto",
+                only: set | None = None) -> int:
+    """Upload each game's .cht to /data/ps1-to-ps4/<title id>/cheats.cht on the PS4.
+    The player reads it from there, so cheats change without rebuilding the PKG."""
+    import ftplib
+    from . import cheats
     games = scan(folder)
-    codes = cheats.get_cheats(games, os.path.join(out_dir, "cheats"), log)
+    if only is not None:
+        games = [g for g in games if g.title_id in only]
+    codes = cheats.get_cheats(games, os.path.join(out_dir, "cheats"), log, mode)
+    if not codes:
+        log("No cheat files to send.")
+        return 0
     f = ftplib.FTP()
     f.connect(host, 2121, timeout=15)
     f.login()
@@ -167,17 +228,7 @@ def send_cheats(folder: str, out_dir: str, host: str, log=print) -> int:
         path = codes.get(g.key)
         if not path:
             continue
-        remote = f"/data/ps1-to-ps4/{g.title_id}"
-        for d in ("/data/ps1-to-ps4", remote):
-            try:
-                f.mkd(d)
-            except ftplib.error_perm:
-                pass   # already exists
-        clean = path + ".clean"
-        kept, dropped = cheats.write_clean_cht(path, clean)
-        with open(clean, "rb") as fh:
-            f.storbinary(f"STOR {remote}/cheats.cht", io.BytesIO(fh.read()))
-        os.remove(clean)
+        kept, dropped = upload_cheat(f, g.title_id, path)
         sent += 1
         log(f"  {g.title_id}  {g.title}: {kept} cheats"
             + (f" ({dropped} unusable placeholder codes left out)" if dropped else ""))
@@ -188,13 +239,18 @@ def send_cheats(folder: str, out_dir: str, host: str, log=print) -> int:
 
 def build_all(folder: str, out_dir: str, bios: list | None = None, skip_existing: bool = True,
               only: list | None = None, log=print, progress=lambda p: None,
-              stop=lambda: False, box_art: bool = True, with_cheats_only: bool = False) -> dict:
+              stop=lambda: False, box_art: bool = True, with_cheats_only: bool = False,
+              cheat_mode: str = "auto") -> dict:
     player = builder.default_player_dir()
     tool = builder.default_pkg_tool()
     if not player:
         raise RuntimeError("The built-in player isn't built yet: run player\\build.ps1")
     if not tool:
         raise RuntimeError("PkgTool.Core.exe not found: set OO_PS4_TOOLCHAIN")
+    miss = builder.ensure_player_modules(player)
+    if miss:
+        raise RuntimeError("The player is missing " + ", ".join(miss) + " (copied from the OpenOrbis "
+                           "toolchain samples: check OO_PS4_TOOLCHAIN)")
     os.makedirs(out_dir, exist_ok=True)
     games = scan(folder)
     save_index(out_dir, games)
@@ -210,11 +266,12 @@ def build_all(folder: str, out_dir: str, bios: list | None = None, skip_existing
         except Exception as e:  # noqa: BLE001  (offline etc.: build with title cards)
             log(f"  box art unavailable ({e}); using title cards")
     codes = {}
-    if box_art:
+    if cheat_mode != "off" and (box_art or cheat_mode == "manual"):
         from . import cheats
-        log("Cheats (libretro-database):")
+        log("Cheats (" + ("libretro-database + your own .cht files" if cheat_mode == "auto"
+                          else "your own .cht files only") + "):")
         try:
-            codes = cheats.get_cheats(games, os.path.join(out_dir, "cheats"), log)
+            codes = cheats.get_cheats(games, os.path.join(out_dir, "cheats"), log, cheat_mode)
             log(f"  {len(codes)}/{len(games)} games have cheats")
         except Exception as e:  # noqa: BLE001
             log(f"  cheats unavailable ({e})")

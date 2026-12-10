@@ -82,7 +82,8 @@ def clean_title(name: str) -> str:
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("ps1-to-ps4  ·  PS1 → PS4 fPKG")
+        from . import __version__
+        self.title(f"ps1-to-ps4 {__version__}  ·  PS1 → PS4 fPKG")
         # fit the screen (leave room for the taskbar), placed at the top-left
         h = min(840, self.winfo_screenheight() - 90)
         self.geometry(f"960x{h}+20+10")
@@ -192,6 +193,14 @@ class App(tk.Tk):
         ttk.Label(row, text="PS4 IP").pack(side="left", padx=6, pady=4)
         ttk.Entry(row, textvariable=self.v_ip, width=16).pack(side="left", padx=6)
         ttk.Checkbutton(row, text="Upload to the PS4 after building", variable=self.v_send).pack(side="left", padx=10)
+        crow = ttk.Frame(f4)
+        crow.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.v_cheat = tk.StringVar(value=self.s.get("cheat_mode", "auto"))
+        ttk.Label(crow, text="Cheats").pack(side="left", padx=6, pady=4)
+        for val, txt in (("auto", "Auto (my list, else database)"), ("manual", "Manual (my list only)"),
+                         ("off", "Off")):
+            ttk.Radiobutton(crow, text=txt, value=val, variable=self.v_cheat).pack(side="left", padx=(6, 4))
+        ttk.Button(crow, text="Edit cheats…", command=self.edit_cheats).pack(side="left", padx=(12, 0))
 
         # run
         f5 = ttk.Frame(self)
@@ -203,7 +212,7 @@ class App(tk.Tk):
         ttk.Button(top, text="Test on PC (DuckStation)", command=self.test_pc).pack(side="left", padx=(8, 0))
         self.btn_batch = ttk.Button(top, text="Build whole folder…", command=self.start_batch)
         self.btn_batch.pack(side="left", padx=(8, 0))
-        ttk.Button(top, text="Find cheat…", command=self.find_cheat).pack(side="left", padx=(8, 0))
+        ttk.Button(top, text="Find cheat (memory search)…", command=self.find_cheat).pack(side="left", padx=(8, 0))
         self.prog = ttk.Progressbar(top, mode="determinate", maximum=1.0)
         self.prog.pack(side="left", fill="x", expand=True, padx=10)
         self.logbox = tk.Text(f5, height=10, bg=PANEL, fg=FG, insertbackground=FG, highlightthickness=1,
@@ -306,7 +315,7 @@ class App(tk.Tk):
         save_settings({"donor": self.v_donor.get(), "template": self.v_tmpl.get(), "tool": self.v_tool.get(),
                        "out": self.v_out.get(), "ip": self.v_ip.get(), "send": self.v_send.get(),
                        "bios": self.v_bios.get(), "core": self.v_core.get(), "rbase": self.v_rbase.get(),
-                       "mode": self._mode()})
+                       "mode": self._mode(), "cheat_mode": self.v_cheat.get()})
 
     def test_pc(self):
         """Prepare the patched game (RetroArch layout) and open it in DuckStation."""
@@ -357,6 +366,49 @@ class App(tk.Tk):
         self.prog.configure(value=0)
         threading.Thread(target=self._run, args=(job,), daemon=True).start()
 
+    def _single_game(self):
+        """The game in the disc list as a batch.Game (for cheat lookups), or None."""
+        from . import batch
+        if not self.discs:
+            return None
+        first = self.discs[0]["cue"]
+        return batch.Game(key=batch.game_key(os.path.basename(first)),
+                          title=self.v_title.get().strip() or clean_title(os.path.basename(first)),
+                          title_id=self.v_tid.get().strip().upper(),
+                          discs=[(i + 1, d["cue"]) for i, d in enumerate(self.discs)])
+
+    def edit_cheats(self):
+        """Open the cheat editor for the game in the disc list, or pick a game file."""
+        from . import cheatedit
+        g = self._single_game()
+        if g is None:
+            p = filedialog.askopenfilename(title="Pick the game to edit cheats for",
+                                           filetypes=[("PS1 discs", "*.cue *.chd")])
+            if not p:
+                return
+            from . import batch
+            tid = ""
+            if p.lower().endswith(".cue"):
+                try:
+                    tid = discmod.detect_game_id(discmod.parse_cue(p).data_bin) or ""
+                except Exception:  # noqa: BLE001
+                    tid = ""
+            key = batch.game_key(os.path.basename(p))
+            g = batch.Game(key=key, title=batch.short_title(key),
+                           title_id=tid or batch.hashed_id(key, set()), discs=[(1, p)])
+        self._save()
+        cheatedit.CheatEditor(self, g.discs[0][1], g.title, g.title_id, self.v_ip.get().strip(),
+                              self.v_out.get())
+
+    def _cheats_for(self, g, log) -> str | None:
+        from . import cheats
+        try:
+            return cheats.get_cheats([g], os.path.join(self.v_out.get(), "cheats"), log,
+                                     self.v_cheat.get()).get(g.key)
+        except Exception as e:  # noqa: BLE001  (offline: build without)
+            log(f"  cheats unavailable ({e})")
+            return None
+
     def find_cheat(self):
         from . import cheatwin
         self._save()
@@ -386,10 +438,12 @@ class App(tk.Tk):
         self.prog.configure(value=0)
         bios = [self.v_bios.get()] if self.v_bios.get() else []
         upload = self.v_send.get() and self.v_ip.get().strip()
+        mode = self.v_cheat.get()
 
         def run():
             try:
-                res = batch.build_all(folder, out, bios=bios, log=self.log, progress=self.set_prog)
+                res = batch.build_all(folder, out, bios=bios, log=self.log, progress=self.set_prog,
+                                      cheat_mode=mode)
                 not_sent = []
                 if upload:
                     for g in res["built"]:
@@ -400,6 +454,12 @@ class App(tk.Tk):
                             not_sent.append(g.title)
                 msg = (f"Built {len(res['built'])}, skipped {len(res['skipped'])}, "
                        f"failed {len(res['failed'])}.\n\n{out}")
+                if upload and mode != "off":
+                    try:   # cheat lists live in /data on the PS4, so they also update games already there
+                        batch.send_cheats(folder, out, upload, log=self.log, mode=mode,
+                                          only={g.title_id for g in res["games"]})
+                    except Exception as e:  # noqa: BLE001
+                        self.log(f"✖ cheats: {e}")
                 if not_sent:
                     msg += f"\n\nNot sent to the PS4 ({len(not_sent)}): " + ", ".join(not_sent)
                 self.after(0, lambda: messagebox.showinfo(APP, msg))
@@ -451,10 +511,18 @@ class App(tk.Tk):
 
     def _run(self, job):
         try:
+            g = self._single_game()
+            if g is not None and builder.is_player(job.donor_dir) and self.v_cheat.get() != "off":
+                g.title_id = job.title_id
+                job.cheats = self._cheats_for(g, self.log)
+                self.log(f"Cheats: {os.path.basename(job.cheats)}" if job.cheats else "Cheats: none")
             res = builder.build(job, self.log, self.set_prog)
             pkg = res.get("pkg")
             if pkg and self.v_send.get() and self.v_ip.get():
                 ftp.upload(pkg, self.v_ip.get().strip(), log=self.log, progress=self.set_prog)
+                if job.cheats:
+                    from . import batch
+                    batch.send_cheat_file(self.v_ip.get().strip(), job.title_id, job.cheats, log=self.log)
             self.log("✔ Done.")
             where = pkg or res.get("work_dir")
             self.after(0, lambda: messagebox.showinfo(APP, f"Finished.\n\n{where}"))

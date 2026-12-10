@@ -49,10 +49,13 @@ def cli(argv):
     bt.add_argument("--list", action="store_true", help="just list the games found")
     bt.add_argument("--no-covers", action="store_true", help="don't download box art or cheats")
     bt.add_argument("--with-cheats", action="store_true", help="only build games that have cheats")
+    bt.add_argument("--cheats", choices=["auto", "manual", "off"], default="auto",
+                    help="auto: own .cht next to the game, else download; manual: own .cht only")
     sc = sub.add_parser("send-cheats", help="upload cheat files to the PS4 (no PKG rebuild needed)")
     sc.add_argument("folder", help="the games folder (same as for batch)")
     sc.add_argument("--out", required=True, help="the PKG output folder (holds the cheats cache)")
     sc.add_argument("--ps4", required=True)
+    sc.add_argument("--cheats", choices=["auto", "manual"], default="auto")
     sd = sub.add_parser("send", help="upload every .pkg in a folder to the PS4 (GoldHEN FTP)")
     sd.add_argument("folder")
     sd.add_argument("--ps4", required=True)
@@ -61,7 +64,7 @@ def cli(argv):
 
     if a.cmd == "send-cheats":
         from . import batch
-        batch.send_cheats(a.folder, a.out, a.ps4)
+        batch.send_cheats(a.folder, a.out, a.ps4, mode=a.cheats)
         return 0
 
     if a.cmd == "send":
@@ -114,7 +117,8 @@ def cli(argv):
                 print(f"{g.title_id}  {len(g.discs)} disc(s)  {g.title}")
             return 0
         res = batch.build_all(a.folder, a.out, bios=a.bios, skip_existing=not a.rebuild, only=a.only,
-                              box_art=not a.no_covers, with_cheats_only=a.with_cheats)
+                              box_art=not a.no_covers, with_cheats_only=a.with_cheats,
+                              cheat_mode=a.cheats)
         return 1 if res["failed"] else 0
 
     if a.cmd == "retroarch":

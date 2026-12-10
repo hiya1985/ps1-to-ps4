@@ -21,7 +21,38 @@ PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 def default_player_dir() -> str | None:
     """The built-in player (player/out next to the app), if it has been built."""
     p = os.path.join(PKG_ROOT, "player", "out")
-    return p if os.path.isfile(os.path.join(p, PLAYER_MARKER)) else None
+    if not os.path.isfile(os.path.join(p, PLAYER_MARKER)):
+        return None
+    ensure_player_modules(p)
+    return p
+
+
+# Support files every OpenOrbis app ships. Release downloads contain only the player's
+# eboot.bin, so these are copied from the user's own OpenOrbis toolchain the first time.
+PLAYER_MODULES = {"sce_module/libc.prx": "libc.prx", "sce_module/libSceFios2.prx": "libSceFios2.prx",
+                  "sce_sys/about/right.sprx": "right.sprx"}
+
+
+def ensure_player_modules(player_dir: str) -> list[str]:
+    """Copy missing OpenOrbis support files into the player folder. Returns what's still missing."""
+    missing = [rel for rel in PLAYER_MODULES if not os.path.isfile(os.path.join(player_dir, rel))]
+    tc = os.environ.get("OO_PS4_TOOLCHAIN")
+    if not missing or not tc or not os.path.isdir(os.path.join(tc, "samples")):
+        return missing
+    found = {}
+    for root, _, files in os.walk(os.path.join(tc, "samples")):
+        for f in files:
+            found.setdefault(f, os.path.join(root, f))
+    still = []
+    for rel in missing:
+        src = found.get(PLAYER_MODULES[rel])
+        if src:
+            dest = os.path.join(player_dir, *rel.split("/"))
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(src, dest)
+        else:
+            still.append(rel)
+    return still
 
 
 def default_pkg_tool() -> str | None:
@@ -189,6 +220,11 @@ def validate(job: Job) -> list[str]:
         errs.append("PKG tool path does not exist.")
     if job.pkg_tool and not job.donor_dir:
         errs.append("Building a PKG needs a donor emulator folder.")
+    if is_player(job.donor_dir):
+        miss = ensure_player_modules(job.donor_dir)
+        if miss:
+            errs.append("The player is missing " + ", ".join(miss) + ". Install the OpenOrbis toolchain "
+                        "and set OO_PS4_TOOLCHAIN so the app can copy them from its samples.")
     return errs
 
 
